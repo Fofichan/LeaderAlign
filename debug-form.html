@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html>
+<head><title>Debug Form Data</title></head>
+<body>
+<h3>Test Form Data Flow</h3>
+<script>
+// Simulate the form data flow issue
+const originalText = "Dado otorgo permisos de ubicación\nCuando abro la aplicación\nEntonces el mapa muestra los vehículos disponibles";
+
+console.log("1. Original stored text:", originalText);
+
+// Parse function (from client)
+function parseCriteriosFromText(text) {
+  const lines = text.split('\n').filter(line => line.trim());
+  const criterios = [];
+  let currentCriterio = { given: "", when: "", then: "" };
+  
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const lowerTrimmed = trimmed.toLowerCase();
+    
+    if (lowerTrimmed.startsWith('dado que') || lowerTrimmed.startsWith('dado ')) {
+      if (currentCriterio.given || currentCriterio.when || currentCriterio.then) {
+        criterios.push(currentCriterio);
+        currentCriterio = { given: "", when: "", then: "" };
+      }
+      currentCriterio.given = trimmed.replace(/^dado\s+(que\s+)?/i, '');
+    } else if (lowerTrimmed.startsWith('cuando')) {
+      currentCriterio.when = trimmed.replace(/^cuando\s+/i, '');
+    } else if (lowerTrimmed.startsWith('entonces')) {
+      currentCriterio.then = trimmed.replace(/^entonces\s+/i, '');
+    } else if (!currentCriterio.given && !currentCriterio.when && !currentCriterio.then) {
+      currentCriterio.given = trimmed;
+    } else if (currentCriterio.given && !currentCriterio.when) {
+      currentCriterio.when = trimmed;
+    } else if (currentCriterio.given && currentCriterio.when && !currentCriterio.then) {
+      currentCriterio.then = trimmed;
+    }
+  }
+  
+  if (currentCriterio.given || currentCriterio.when || currentCriterio.then) {
+    criterios.push(currentCriterio);
+  }
+  
+  return criterios.length > 0 ? criterios : [{ given: "", when: "", then: "" }];
+}
+
+const parsed = parseCriteriosFromText(originalText);
+console.log("2. Parsed to form data:", parsed);
+
+// Convert back to storage format (from server)
+const backToText = parsed
+  .map(c => `Dado ${c.given}\nCuando ${c.when}\nEntonces ${c.then}`)
+  .join("\n\n");
+
+console.log("3. Converted back to storage:", backToText);
+
+// Parse again (when editing existing story)
+const reparsed = parseCriteriosFromText(backToText);
+console.log("4. Re-parsed for editing:", reparsed);
+
+document.body.innerHTML += '<pre>' + JSON.stringify({
+  originalText,
+  parsed,
+  backToText,
+  reparsed
+}, null, 2) + '</pre>';
+</script>
+</body>
+</html>

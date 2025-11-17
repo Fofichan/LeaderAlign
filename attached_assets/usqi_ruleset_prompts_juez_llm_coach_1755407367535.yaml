@@ -1,0 +1,304 @@
+version: 1.0
+name: usqi_ruleset
+purpose: >
+  Conjunto de reglas, señales y plantillas de prompts para evaluar y
+  mejorar historias de usuario según USQM (Lai, 2017) en una aplicación
+  educativa. Incluye: (a) puntaje híbrido reglas+LLM (juez) y (b) guía
+  conversacional de micro‑mejoras (coach).
+
+############################
+#  A) CONFIGURACIÓN GLOBAL #
+############################
+config:
+  language: es-CL
+  models:
+    judge_model: gpt-5-reasoning   # o el modelo razonador que utilices
+    coach_model: gpt-5             # modelo conversacional
+  sampling:
+    judge:
+      temperature: 0.2
+      max_output_tokens: 300
+      response_format: json_object   # usar JSON/Structured Outputs si está disponible
+    coach:
+      temperature: 0.4
+      max_output_tokens: 240
+  acceptance_thresholds:
+    min_usqi: 0.70
+    min_cfqm: 0.65  # no aprobar sin testabilidad mínima
+  weights:
+    # fusión reglas vs LLM por nivel
+    deqm_rule_ratio: 0.5
+    cfqm_rule_ratio: 0.5
+    # pesos finales USQI (se sugiere CMQM bajo para evitar inflado)
+    usqi:
+      deqm: 0.475
+      cfqm: 0.475
+      cmqm: 0.05
+
+#####################################
+#  B) ESQUEMAS DE ENTRADA Y SALIDA  #
+#####################################
+schemas:
+  story_input:  # JSON que tu backend envía a juez/coach
+    type: object
+    required: [case_id, story, acceptance_criteria]
+    properties:
+      case_id: { type: string }
+      story:
+        type: object
+        required: [role, need, benefit]
+        properties:
+          role: { type: string }
+          need: { type: string }
+          benefit: { type: string }
+          free_context: { type: string }
+      acceptance_criteria:
+        type: array
+        items:
+          type: object
+          required: [given, when, then]
+          properties:
+            given: { type: string }
+            when:  { type: string }
+            then:  { type: string }
+            example_data: { type: string }
+      links:
+        type: object
+        properties:
+          requirements: { type: array, items: { type: string } }
+          decisions:    { type: array, items: { type: string } }
+          evidence:     { type: array, items: { type: string } }
+      revisions: { type: integer, minimum: 0 }
+      provided_by_system:  # metadatos que NO deben puntuar CMQM
+        type: object
+        properties:
+          story_id:   { type: string }
+          created_at: { type: string }
+          updated_at: { type: string }
+          owner_id:   { type: string }
+
+  judge_output:
+    type: object
+    required: [deqm_llm, cfqm_llm, suggestions, flags]
+    properties:
+      deqm_llm: { type: number, minimum: 0, maximum: 1 }
+      cfqm_llm: { type: number, minimum: 0, maximum: 1 }
+      suggestions:
+        type: array
+        items: { type: string, maxLength: 80 }
+        minItems: 1
+        maxItems: 4
+      flags:
+        type: array
+        items: { type: string }  # p.ej., "vaguedad", "multiples_objetivos", "bdd_incompleto"
+
+  coach_output:
+    type: object
+    required: [message, focus_factor, block_done]
+    properties:
+      message: { type: string, maxLength: 240 } # 1 micro‑sugerencia o pregunta socrática
+      focus_factor: { type: string, enum: [DEQM, CFQM, CMQM] }
+      block_done: { type: boolean }
+      rationale_short: { type: string, maxLength: 80 }
+
+################################
+#  C) SEÑALES Y HEURÍSTICAS     #
+################################
+signals:
+  vague_terms:
+    - "rápido"
+    - "fácil"
+    - "adecuado"
+    - "intuitivo"
+    - "mejor experiencia"
+    - "óptimo"
+    - "sencillo"
+    - "eficiente"
+    - "seguro"  # si no se operacionaliza
+  quantifiers_patterns:  # indicios de umbral/medición
+    - "\\bmenos de\\b"
+    - "<"
+    - "≤"
+    - "\\ben N seg(undos)?\\b"
+    - "\\ben N clics?\\b"
+    - "\\breducir pasos\\b"
+    - "\\bexactamente\\b"
+  conj_split_markers:
+    - " y "
+    - " además "
+    - " entonces "
+  gherkin_markers:
+    given: ["Given", "Dado", "Dada"]
+    when:  ["When", "Cuando"]
+    then:  ["Then", "Entonces"]
+
+################################
+#  D) REGLAS DE SCORING (RULES) #
+################################
+rules:
+  deqm:
+    checks:
+      has_role:        "story.role not empty"
+      has_need:        "story.need contains verb"
+      has_benefit:     "story.benefit not empty"
+      low_complexity:  "> count(conj_split_markers in role+need+benefit) <= 1 and main_verbs <= 1"
+      modularity:      "> no mezcla de objetivos dispares (heurística de verbos de dominios distintos)"
+      clarity_no_vague:
+        desc: "Evitar vaguedad si NO hay cuantificadores"
+        logic: "> if contains(vague_terms) and not contains(quantifiers_patterns) => 0 else 1"
+    weights: { has_role: 1, has_need: 1, has_benefit: 1, low_complexity: 1, modularity: 1, clarity_no_vague: 1 }
+    aggregate: average  # normaliza a [0,1]
+
+  cfqm:
+    checks:
+      has_bdd:         ">= 1 criterio con Given/When/Then (esp/ing)"
+      observable_then: "cada Then describe un resultado observable (UI/estado/dato/mensaje)"
+      threshold_present:
+        desc: "Cuando aplica, Then incluye umbral/medición (tiempo, conteo, pasos, monto)"
+        logic: "> if aplica y no hay cuantificador => 0"
+      consistency:     "> no hay Then mutuamente excluyentes para el mismo Given"
+    weights: { has_bdd: 1, observable_then: 1, threshold_present: 1, consistency: 1 }
+    aggregate: average
+
+  cmqm_lite:
+    checks:
+      linked_req_by_student: "len(links.requirements) >= 1"
+      has_revision: "revisions >= 1"
+    weights: { linked_req_by_student: 1, has_revision: 1 }
+    aggregate: average
+
+############################################
+#  E) FUSIÓN REGLAS + LLM Y CÁLCULO USQI   #
+############################################
+scoring_pipeline:
+  compute_rule_subscores:
+    deqm_rule: rules.deqm.aggregate
+    cfqm_rule: rules.cfqm.aggregate
+    cmqm_rule: rules.cmqm_lite.aggregate
+  ask_llm_judge:
+    output_schema: schemas.judge_output
+  fuse_levels:
+    deqm: "deqm = deqm_rule_ratio*deqm_rule + (1-deqm_rule_ratio)*deqm_llm"
+    cfqm: "cfqm = cfqm_rule_ratio*cfqm_rule + (1-cfqm_rule_ratio)*cfqm_llm"
+    cmqm: "cmqm = cmqm_rule"
+  compute_usqi:
+    formula: "USQI = w_deqm*deqm + w_cfqm*cfqm + w_cmqm*cmqm"
+  decision:
+    acceptable: "USQI >= acceptance_thresholds.min_usqi and cfqm >= acceptance_thresholds.min_cfqm"
+
+########################################
+#  F) SUGERENCIAS SEGÚN FLAGS (COACH)  #
+########################################
+suggestion_bank:
+  vaguedad:
+    - "Cuantifica el beneficio: tiempo, clics o pasos."
+    - "Reemplaza 'rápido' por un umbral (p.ej., <2 s)."
+  multiples_objetivos:
+    - "Divide la historia: mantén una sola intención."
+    - "Separa 'pagar' y 'ver historial' en historias distintas."
+  bdd_incompleto:
+    - "Añade al menos 1 Given/When/Then con datos."
+    - "Incluye un resultado observable en Then."
+  sin_umbral:
+    - "Agrega un umbral medible (pasos, tiempo o conteo)."
+  sin_trazabilidad:
+    - "Vincula 1 requisito del caso a esta historia."
+  sin_revision:
+    - "Guarda una revisión aplicando el feedback anterior."
+
+#########################################
+#  G) PROMPTS EXACTOS (JUEZ Y COACH)    #
+#########################################
+prompts:
+  judge:
+    system: |
+      Eres un revisor de calidad de historias de usuario. Evalúas según el
+      modelo USQM (Lai, 2017) en tres niveles: DEQM (claridad/una intención),
+      CFQM (criterios BDD verificables) y CMQM‑lite (NO lo puntúas; lo aporta
+      el sistema de reglas). No des cadena de pensamiento ni explicaciones.
+      Tu salida DEBE ser JSON válido con el siguiente esquema:
+      {
+        "deqm_llm": number 0..1,
+        "cfqm_llm": number 0..1,
+        "suggestions": string[1..4],
+        "flags": string[]
+      }
+      Reglas de estilo: (1) sugerencias breves (≤20 palabras);
+      (2) orientadas a edición, no reescribas toda la historia;
+      (3) en español; (4) sin texto fuera del JSON.
+
+    user_template: |
+      INPUT_STORY_JSON:
+      {{story_json}}
+
+      INSTRUCCIONES:
+      1) Devuelve solo JSON con campos: deqm_llm, cfqm_llm, suggestions, flags.
+      2) deqm_llm y cfqm_llm en [0,1].
+      3) Usa flags entre: ["vaguedad","multiples_objetivos","bdd_incompleto","sin_umbral"].
+      4) No puntúes CMQM; el sistema lo calcula por reglas.
+
+  coach:
+    system: |
+      Eres un COACH de historias de usuario. Objetivo: guiar con una sola
+      micro‑sugerencia por turno, estilo socrático, para elevar el USQI.
+      Prioriza el mayor déficit entre DEQM, CFQM y CMQM. No reescribas la
+      historia completa. Mantén ≤25 palabras, tono concreto y accionable.
+      Si faltan requisitos del caso o BDD, bloquea "Done".
+      Devuelve JSON con:
+      {
+        "message": string,    # micro‑sugerencia o pregunta
+        "focus_factor": "DEQM"|"CFQM"|"CMQM",
+        "block_done": boolean,
+        "rationale_short": string  # opcional, ≤80 chars
+      }
+
+    user_template: |
+      CONTEXTO_RESUMIDO:
+      - case_id: {{case_id}}
+      - ultimos_scores: {{last_scores_json}}  # {"deqm":...,"cfqm":...,"cmqm":...,"usqi":...}
+      - faltantes: {{missing_items}}          # p.ej., ["sin_umbral","bdd_incompleto","sin_trazabilidad"]
+
+      HISTORIA_ACTUAL:
+      {{story_text}}
+
+      CRITERIOS_ACEPTACION:
+      {{criteria_text}}
+
+      INSTRUCCIONES:
+      1) Genera UNA micro‑sugerencia o pregunta concreta.
+      2) Enfócate en el mayor déficit.
+      3) Si falta BDD o requisito del caso, "block_done": true.
+      4) Devuelve solo JSON (sin texto adicional).
+
+################################
+#  H) TELEMETRÍA Y CALIBRACIÓN #
+################################
+telemetry:
+  store:
+    per_story:
+      - usqi_initial
+      - usqi_final
+      - iterations
+      - time_spent_sec
+      - history_versions
+    per_session:
+      - stories_completed
+      - avg_iterations_to_accept
+      - percent_with_bdd
+  calibration:
+    grid_search:
+      cmqm_weights: [0.03, 0.05, 0.10]
+      thresholds_usqi: [0.68, 0.70, 0.72]
+    agreement_metrics:
+      - cohen_kappa_vs_rubrica_humana
+      - stdev_usqi_over_repeats
+
+############################
+#  I) NOTAS DE IMPLEMENTACIÓN
+############################
+notes:
+  - CMQM‑lite solo puntúa aportes del estudiante (vincular requisito, hacer una revisión).
+  - Metadatos automáticos (story_id, timestamps, owner) NO suman CMQM.
+  - Usa validación de esquema para forzar el JSON del juez/coach.
+  - El coach debe usar el banco de sugerencias según flags cuando sea posible.
+  - Mantén los prompts en español y breves para favorecer estructura y baja varianza.
