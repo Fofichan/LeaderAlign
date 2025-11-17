@@ -4,10 +4,6 @@
 
 This is a research application designed to evaluate self-leadership traits and user story quality through an interactive web-based assessment. The application guides students through a complete research flow: participant registration, informed consent, RSLQ (Revised Self-Leadership Questionnaire) completion, and a hands-on activity creating user stories for a fictional case study called "Ecomóvil" with AI-powered feedback. The system is built to collect ethical, traceable data for academic research while providing immediate feedback to improve user story quality.
 
-## User Preferences
-
-Preferred communication style: Simple, everyday language.
-
 ## System Architecture
 
 ### Frontend Architecture
